@@ -13,6 +13,34 @@ from backend.fragrelay.burst import bitmap
 from backend.fragrelay.mesh import sessions as mesh_sessions
 from backend.fragrelay.relay import promoter
 
+# cut09：超长片在长度关即被拒，拒绝路径上任何留存分配都以此为硬顶，
+# 与线上投喂的超长字节数脱钩（由 tests/test_cut09_oversize.py 钉死）。
+OVERSIZE_INGEST_MEMORY_BUDGET = 256 * 1024
+
+_B64_ALPHABET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+)
+
+
+class OversizePayloadError(ValueError):
+    """分片解码字节数超过协议版本登记上限（cut09 主链路拦截信号）。"""
+
+    def __init__(self, payload_len: int, limit: int, version_tag: str):
+        super().__init__(
+            f"分片载荷 {payload_len} 字节超过版本 {version_tag} 登记上限 {limit} 字节，禁出正式"
+        )
+        self.payload_len = payload_len
+        self.limit = limit
+        self.version_tag = version_tag
+
+
+def decoded_b64_len(text: str) -> int:
+    """只算 base64 解码后的字节长度，绝不 materialize 解码字节（内存关）。"""
+    meaningful = sum(1 for ch in text if ch in _B64_ALPHABET)
+    if meaningful == 0:
+        return 0
+    return (meaningful * 6) // 8
+
 
 @dataclass
 class FragmentPacket:
@@ -25,7 +53,11 @@ class FragmentPacket:
     version_tag: str
 
     def payload_bytes(self) -> bytes:
-        return base64.b64decode(self.payload_b64.encode())
+        cached = getattr(self, "_decoded_bytes", None)
+        if cached is None:
+            cached = base64.b64decode(self.payload_b64.encode())
+            self._decoded_bytes = cached
+        return cached
 
     def computed_checksum(self) -> str:
         h = hashlib.sha256()
@@ -34,7 +66,8 @@ class FragmentPacket:
         return h.hexdigest()
 
     def payload_len_safe(self) -> int:
-        return len(self.payload_bytes())
+        # 长度专用路径：不触发 base64 解码，超长片不会把完整载荷带进内存。
+        return decoded_b64_len(self.payload_b64)
 
 
 def _version_row(conn, tag: str):
@@ -50,10 +83,14 @@ def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
         ver = _version_row(conn, packet.version_tag)
         if not ver:
             raise ValueError(f"协议版本未登记 {packet.version_tag}")
-        if packet.payload_len_safe() > int(ver["max_payload_bytes"]):
-            raise ValueError("分片载荷超过登记上限")
+        # cut09 长度关：纯算术长度，先行于 base64 解码、会话开立与任何写库。
+        payload_len = packet.payload_len_safe()
+        limit = int(ver["max_payload_bytes"])
+        if payload_len > limit:
+            raise OversizePayloadError(payload_len, limit, packet.version_tag)
         if packet.seq_no < 0 or packet.seq_no >= int(ver["seq_wrap"]):
             raise ValueError("分片序号越界")
+        # 仅在长度确认合规后才 materialize 解码字节并做校验和。
         if packet.computed_checksum() != packet.checksum_hex.lower():
             raise ValueError("分片校验和不匹配")
 

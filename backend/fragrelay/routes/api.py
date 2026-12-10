@@ -87,6 +87,20 @@ def open_sessions(authorization: str | None = Header(default=None)) -> list[dict
     return mesh_sessions.list_open_sessions()
 
 
+@router.get("/protocol/versions")
+def protocol_versions(authorization: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    auth.require_mesh_operator(_token(authorization))
+    from backend.fragrelay import db
+
+    with db.transaction() as conn:
+        rows = db.fetch_all(
+            conn,
+            "SELECT version_tag, checksum_algo, max_payload_bytes, seq_wrap, is_promotable, registered_at "
+            "FROM protocol_versions ORDER BY version_tag",
+        )
+        return db.rows_to_dicts(rows)
+
+
 @router.post("/burst/ingest")
 def burst_ingest(body: BurstIngestBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     auth.require_mesh_operator(_token(authorization))

@@ -21,6 +21,21 @@ def try_promote_session(conn: sqlite3.Connection, session_id: int) -> dict[str, 
     snap = bitmap.snapshot(conn, session_id)
     if not snap["is_complete"]:
         return None
+    # cut09 升册闸：入站长度关的纵深防御，超长片永不入正式报文册。
+    limit = int(ver["max_payload_bytes"])
+    oversize = db.fetch_one(
+        conn,
+        "SELECT seq_no, payload_len FROM fragment_ingress WHERE session_id=? AND payload_len > ? LIMIT 1",
+        (session_id, limit),
+    )
+    if oversize:
+        db.journal_event(
+            conn,
+            session_id,
+            "promotion_blocked_oversize",
+            {"seq_no": int(oversize["seq_no"]), "payload_len": int(oversize["payload_len"]), "limit": limit},
+        )
+        return None
     existing = db.fetch_one(conn, "SELECT id FROM formal_messages WHERE message_uid=?", (sess["message_uid"],))
     if existing:
         return db.row_to_dict(existing)
